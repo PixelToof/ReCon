@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -19,7 +20,7 @@ class ApiClient {
   static const String userIdKey = "userId";
   static const String machineIdKey = "machineId";
   static const String tokenKey = "token";
-  static const String passwordKey = "password";
+  static const String _legacyPasswordKey = "password";
   static const String uidKey = "uid";
   static const Duration sessionExtendInterval = Duration(hours: 1);
 
@@ -51,7 +52,7 @@ class ApiClient {
 
   void addLogoutListener(VoidCallback listener) => _logoutNotifier.addListener(listener);
 
-  static Future<AuthenticationData> tryLogin({required String username, required String password, bool rememberMe = true, bool rememberPass = true, String? oneTimePad}) async {
+  static Future<AuthenticationData> tryLogin({required String username, required String password, bool rememberMe = true, String? oneTimePad}) async {
     final body = {
       (username.contains("@") ? "email" : "username"): username.trim(),
       "authentication": {r"$type": "password", "password": password},
@@ -76,38 +77,30 @@ class ApiClient {
       await storage.write(key: machineIdKey, value: authData.secretMachineIdHash);
       await storage.write(key: tokenKey, value: authData.token);
       await storage.write(key: uidKey, value: authData.uid);
-      if (rememberPass) await storage.write(key: passwordKey, value: password);
     }
     return authData;
   }
 
   static Future<AuthenticationData> tryCachedLogin() async {
     const storage = FlutterSecureStorage(aOptions: AndroidOptions.defaultOptions);
-    var userId = await storage.read(key: userIdKey);
+    // Remove passwords written by older versions, even when there is no cached session.
+    try {
+      await storage.delete(key: _legacyPasswordKey);
+    } on PlatformException {
+      Logger("API").warning("Could not remove the password saved by an older version of ReCon.");
+    }
+    final userId = await storage.read(key: userIdKey);
     final machineId = await storage.read(key: machineIdKey);
     final token = await storage.read(key: tokenKey);
-    final password = await storage.read(key: passwordKey);
     final uid = await storage.read(key: uidKey);
 
-    if (userId == null || machineId == null || uid == null) {
+    if (userId == null || machineId == null || token == null || uid == null) {
       return AuthenticationData.unauthenticated();
     }
 
-    if (token != null) {
-      final response = await http.patch(buildFullUri("/userSessions"), headers: {"Authorization": "res $userId:$token", "UID": uid});
-      if (response.statusCode < 300) {
-        return AuthenticationData(userId: userId, token: token, secretMachineIdHash: machineId, isAuthenticated: true, uid: uid);
-      }
-    }
-
-    if (password != null) {
-      try {
-        userId = userId.startsWith("U-") ? userId.replaceRange(0, 2, "") : userId;
-        final loginResult = await tryLogin(username: userId, password: password, rememberPass: true);
-        if (loginResult.isAuthenticated) return loginResult;
-      } catch (_) {
-        // We don't need to notify the user if the cached login fails behind the scenes, so just ignore any exceptions.
-      }
+    final response = await http.patch(buildFullUri("/userSessions"), headers: {"Authorization": "res $userId:$token", "UID": uid});
+    if (response.statusCode < 300) {
+      return AuthenticationData(userId: userId, token: token, secretMachineIdHash: machineId, isAuthenticated: true, uid: uid);
     }
     return AuthenticationData.unauthenticated();
   }
@@ -123,7 +116,7 @@ class ApiClient {
     await storage.delete(key: userIdKey);
     await storage.delete(key: machineIdKey);
     await storage.delete(key: tokenKey);
-    await storage.delete(key: passwordKey);
+    await storage.delete(key: _legacyPasswordKey);
     _logoutNotifier.notify();
   }
 
